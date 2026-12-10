@@ -64,17 +64,35 @@ jobs:
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "Master playlist: \`$URL/master.m3u8?channel=${{ inputs.channel }}\`" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Fetch & echo reconstructed m3u8
+      - name: Wait for tunnel DNS & fetch reconstructed m3u8
         run: |
           MASTER_URL="$PUBLIC_URL/master.m3u8?channel=${{ inputs.channel }}"
+          HOST="$(echo "$PUBLIC_URL" | sed -e 's|https\?://||' -e 's|/.*||')"
+
+          echo "Waiting for DNS to resolve $HOST ..."
+          RESOLVED=0
+          for i in $(seq 1 30); do
+            if getent hosts "$HOST" >/dev/null 2>&1; then
+              echo "DNS resolved after $(( i * 2 ))s."
+              RESOLVED=1
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "$RESOLVED" -ne 1 ]; then
+            echo "DNS for $HOST did not resolve within 60s. Tunnel log:"
+            cat tunnel.log
+            exit 1
+          fi
+
+          echo ""
           echo "GET $MASTER_URL"
           echo ""
 
-          # Fetch once, print to log, and capture for the summary
-          PLAYLIST="$(curl -sS "$MASTER_URL")"
+          PLAYLIST="$(curl -sS --retry 5 --retry-delay 2 --retry-all-errors "$MASTER_URL")"
           printf '%s\n' "$PLAYLIST"
 
-          # Also surface the playlist in the job summary for easy copying
           {
             echo ""
             echo "### 📺 Reconstructed m3u8"
