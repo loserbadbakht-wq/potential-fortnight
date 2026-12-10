@@ -39,7 +39,6 @@ jobs:
         run: |
           nohup node scripts/proxy-server.mjs > proxy.log 2>&1 &
           echo $! > proxy.pid
-          # wait for it to come up
           for i in $(seq 1 15); do
             if curl -sf http://127.0.0.1:8080/health >/dev/null; then break; fi
             sleep 1
@@ -70,19 +69,26 @@ jobs:
           MASTER_URL="$PUBLIC_URL/master.m3u8?channel=${{ inputs.channel }}"
           echo "GET $MASTER_URL"
           echo ""
-          curl -sS "$MASTER_URL" | tee master.m3u8
-          echo ""
-          echo "================================================================"
-          echo "Open this URL in VLC / mpv / ffplay while the job is running:"
-          echo "  $MASTER_URL"
-          echo "================================================================"
 
-      - name: Upload m3u8 as artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: master-m3u8
-          path: master.m3u8
-          if-no-files-found: error
+          # Fetch once, print to log, and capture for the summary
+          PLAYLIST="$(curl -sS "$MASTER_URL")"
+          printf '%s\n' "$PLAYLIST"
+
+          # Also surface the playlist in the job summary for easy copying
+          {
+            echo ""
+            echo "### 📺 Reconstructed m3u8"
+            echo ""
+            echo '```m3u8'
+            printf '%s\n' "$PLAYLIST"
+            echo '```'
+            echo ""
+            echo "Open this URL in VLC / mpv / ffplay while the job is running:"
+            echo ""
+            echo '```'
+            echo "$MASTER_URL"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Keep proxy alive
         run: |
