@@ -32,17 +32,11 @@ jobs:
       - name: Install fxTunnel
         run: |
           curl -fsSL https://fxtun.ru/install.sh | sh
-          # The installer places the binary in ~/.local/bin (or /usr/local/bin).
-          # Ensure it is on PATH for subsequent steps.
+          # The installer places the binary in ~/.local/bin.
           export PATH="$HOME/.local/bin:$PATH"
           echo "$HOME/.local/bin" >> $GITHUB_PATH
-          fxtunnel --version
-
-      # (Optional) Log in if you want a reserved subdomain or higher limits.
-      # Set a repository secret FXTUNNEL_TOKEN with a token from fxtun.ru.
-      # - name: Log in to fxTunnel
-      #   if: ${{ secrets.FXTUNNEL_TOKEN != '' }}
-      #   run: echo "${{ secrets.FXTUNNEL_TOKEN }}" | fxtunnel login --token-stdin
+          # Correct syntax: 'version' is a subcommand, not a flag
+          fxtunnel version
 
       - name: Start proxy server on runner
         env:
@@ -74,6 +68,7 @@ jobs:
           # Wait for the public URL to appear in the log
           URL=""
           for i in $(seq 1 30); do
+            # fxTunnel URLs look like https://<subdomain>.fxtun.ru or .fxtun.dev
             URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.fxtun\.(ru|dev)' fxtunnel.log | head -1 || true)
             if [ -n "$URL" ]; then break; fi
             sleep 1
