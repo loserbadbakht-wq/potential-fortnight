@@ -44,10 +44,16 @@ jobs:
           curl -sf http://127.0.0.1:8080/health || { echo "Proxy failed to start"; cat proxy.log; exit 1; }
           echo "Proxy is up on :8080."
 
-      - name: Start localtunnel (with local-host fix and verification)
+      - name: Start localtunnel (IPv4, unique subdomain, health check)
         run: |
-          SUBDOMAIN="twitch-proxy-${{ github.run_id }}"
-          # 关键修改 1: 明确指定 --local-host 127.0.0.1
+          # run_attempt is included so re-runs never collide with a stale
+          # subdomain registration from a previous attempt (cause of 400s).
+          SUBDOMAIN="twitch-proxy-${{ github.run_id }}-${{ github.run_attempt }}"
+          echo "$SUBDOMAIN" > subdomain.txt
+
+          # --local-host 127.0.0.1 forces IPv4. Without it Node resolves
+          # 'localhost' to ::1 first, localtunnel dials the wrong loopback,
+          # and requests intermittently time out as HTTP 408.
           nohup lt --port 8080 --subdomain "$SUBDOMAIN" --local-host 127.0.0.1 > lt.log 2>&1 &
           echo $! > lt.pid
 
@@ -66,28 +72,30 @@ jobs:
             cat lt.log
             exit 1
           fi
+          echo "$PUBLIC_URL" > public_url.txt
 
-          # 关键修改 2: 健康检查，确保隧道已正确转发到本地
-          echo "Verifying tunnel connectivity..."
-          if curl -sf --retry 3 --retry-delay 2 \
+          echo "Verifying tunnel connectivity end-to-end..."
+          if curl -sf --retry 3 --retry-delay 2 --max-time 15 \
                -H "bypass-tunnel-reminder: 1" \
                -H "User-Agent: Mozilla/5.0" \
                "$PUBLIC_URL/health" > /dev/null; then
-            echo "✅ Tunnel is healthy and routing to the proxy."
+            echo "✅ Tunnel is healthy."
           else
-            echo "❌ Tunnel is up but cannot reach the proxy. Restarting lt..."
-            kill $(cat lt.pid) 2>/dev/null || true
+            echo "❌ Tunnel up but cannot reach proxy. Restarting lt..."
+            kill "$(cat lt.pid)" 2>/dev/null || true
             sleep 2
             nohup lt --port 8080 --subdomain "$SUBDOMAIN" --local-host 127.0.0.1 > lt.log 2>&1 &
             echo $! > lt.pid
-            sleep 5
-            if curl -sf --retry 3 --retry-delay 2 \
+            sleep 8
+            PUBLIC_URL=$(grep -oP 'your url is:\s*\K\S+' lt.log | head -1 || true)
+            echo "$PUBLIC_URL" > public_url.txt
+            if curl -sf --retry 3 --retry-delay 2 --max-time 15 \
                  -H "bypass-tunnel-reminder: 1" \
                  -H "User-Agent: Mozilla/5.0" \
                  "$PUBLIC_URL/health" > /dev/null; then
-              echo "✅ Tunnel is now healthy after restart."
+              echo "✅ Tunnel is healthy after restart."
             else
-              echo "❌ Tunnel health check failed after restart."
+              echo "❌ Health check failed after restart."
               cat lt.log
               exit 1
             fi
@@ -95,23 +103,19 @@ jobs:
 
           echo "PUBLIC_URL=$PUBLIC_URL" >> "$GITHUB_ENV"
 
-          TUNNEL_PASSWORD=$(curl -sS https://loca.lt/mytunnelpassword || true)
-          echo "TUNNEL_PASSWORD=$TUNNEL_PASSWORD" >> "$GITHUB_ENV"
-          echo "Tunnel password fetched."
-
           echo "### 🎬 Proxy is live (localtunnel HTTPS)" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "Master playlist: \`${PUBLIC_URL}/master.m3u8?channel=${{ inputs.channel }}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "⚠️ If you see a password page, use the password from \`https://loca.lt/mytunnelpassword\` or add the header \`bypass-tunnel-reminder: 1\`." >> "$GITHUB_STEP_SUMMARY"
+          echo "⚠️ Password page: use the value from \`https://loca.lt/mytunnelpassword\`, or send header \`bypass-tunnel-reminder: 1\`." >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Fetch & echo reconstructed m3u8 (with bypass header)
+      - name: Fetch & echo reconstructed m3u8
         run: |
           MASTER_URL="${PUBLIC_URL}/master.m3u8?channel=${{ inputs.channel }}"
           echo "GET $MASTER_URL"
           echo ""
 
-          PLAYLIST="$(curl -sS --retry 5 --retry-delay 2 --retry-all-errors \
+          PLAYLIST="$(curl -sS --retry 5 --retry-delay 2 --retry-all-errors --max-time 30 \
             -H "bypass-tunnel-reminder: 1" \
             -H "User-Agent: Mozilla/5.0" \
             "$MASTER_URL")"
@@ -131,23 +135,62 @@ jobs:
             echo "$MASTER_URL"
             echo '```'
             echo ""
-            echo "**Note for players:** If your player hits a password page, add the header \`bypass-tunnel-reminder: 1\` or use the password from \`https://loca.lt/mytunnelpassword\`."
+            echo "**Note for players:** If your player hits a password page, add header \`bypass-tunnel-reminder: 1\` or use the password from \`https://loca.lt/mytunnelpassword\`."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Keep proxy alive (with process guardian)
+      - name: Keep proxy alive (guardian with end-to-end health check)
         run: |
           MIN="${{ inputs.duration_minutes }}"
           if [ -z "$MIN" ] || ! [ "$MIN" -gt 0 ] 2>/dev/null; then MIN=60; fi
           if [ "$MIN" -gt 350 ]; then MIN=350; fi
-          echo "Staying alive for $MIN minutes..."
-          # 关键修改 3: 进程守护，定期检查 lt 是否存活
-          for i in $(seq 1 $((MIN * 2))); do
-            if ! kill -0 $(cat lt.pid) 2>/dev/null; then
-              echo "⚠️ localtunnel process died. Restarting..."
-              SUBDOMAIN="twitch-proxy-${{ github.run_id }}"
-              nohup lt --port 8080 --subdomain "$SUBDOMAIN" --local-host 127.0.0.1 > lt.log 2>&1 &
-              echo $! > lt.pid
-              sleep 10 # 等待新隧道建立
+          echo "Staying alive for $MIN minutes with guardian..."
+
+          CHANNEL="${{ inputs.channel }}"
+          ITERATIONS=$(( MIN * 2 ))   # one tick every 30 s
+          FAILS=0
+          MAX_FAILS=3
+
+          restart_lt() {
+            echo "[$(date -u +%H:%M:%S)] restarting lt..."
+            kill "$(cat lt.pid)" 2>/dev/null || true
+            sleep 2
+            nohup lt --port 8080 --subdomain "$(cat subdomain.txt)" \
+              --local-host 127.0.0.1 > lt.log 2>&1 &
+            echo $! > lt.pid
+            sleep 8
+            local NEW_URL OLD_URL
+            NEW_URL=$(grep -oP 'your url is:\s*\K\S+' lt.log | head -1 || true)
+            OLD_URL=$(cat public_url.txt 2>/dev/null || true)
+            if [ -n "$NEW_URL" ]; then
+              echo "$NEW_URL" > public_url.txt
+              if [ "$NEW_URL" != "$OLD_URL" ]; then
+                echo "### 🔄 Tunnel URL changed" >> "$GITHUB_STEP_SUMMARY"
+                echo "" >> "$GITHUB_STEP_SUMMARY"
+                echo "\`${NEW_URL}/master.m3u8?channel=${CHANNEL}\`" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
+          }
+
+          for i in $(seq 1 $ITERATIONS); do
+            if ! kill -0 "$(cat lt.pid)" 2>/dev/null; then
+              echo "[$(date -u +%H:%M:%S)] lt process died"
+              restart_lt
+              FAILS=0
+            else
+              URL=$(cat public_url.txt)
+              if curl -sf --max-time 10 \
+                   -H "bypass-tunnel-reminder: 1" \
+                   -H "User-Agent: Mozilla/5.0" \
+                   "$URL/health" > /dev/null; then
+                FAILS=0
+              else
+                FAILS=$((FAILS + 1))
+                echo "[$(date -u +%H:%M:%S)] health check failed ($FAILS/$MAX_FAILS)"
+                if [ "$FAILS" -ge "$MAX_FAILS" ]; then
+                  restart_lt
+                  FAILS=0
+                fi
+              fi
             fi
             sleep 30
           done
