@@ -44,15 +44,15 @@ jobs:
           curl -sf http://127.0.0.1:8080/health || { echo "Proxy failed to start"; cat proxy.log; exit 1; }
           echo "Proxy is up on :8080."
 
-      - name: Start localtunnel (deterministic subdomain)
+      - name: Start localtunnel (with local-host fix and verification)
         run: |
           SUBDOMAIN="twitch-proxy-${{ github.run_id }}"
-          nohup lt --port 8080 --subdomain "$SUBDOMAIN" > lt.log 2>&1 &
+          # 关键修改 1: 明确指定 --local-host 127.0.0.1
+          nohup lt --port 8080 --subdomain "$SUBDOMAIN" --local-host 127.0.0.1 > lt.log 2>&1 &
           echo $! > lt.pid
 
           PUBLIC_URL=""
           for i in $(seq 1 30); do
-            # localtunnel prints "your url is: https://...."
             PUBLIC_URL=$(grep -oP 'your url is:\s*\K\S+' lt.log | head -1 || true)
             if [ -n "$PUBLIC_URL" ]; then
               echo "localtunnel URL: $PUBLIC_URL"
@@ -67,10 +67,34 @@ jobs:
             exit 1
           fi
 
+          # 关键修改 2: 健康检查，确保隧道已正确转发到本地
+          echo "Verifying tunnel connectivity..."
+          if curl -sf --retry 3 --retry-delay 2 \
+               -H "bypass-tunnel-reminder: 1" \
+               -H "User-Agent: Mozilla/5.0" \
+               "$PUBLIC_URL/health" > /dev/null; then
+            echo "✅ Tunnel is healthy and routing to the proxy."
+          else
+            echo "❌ Tunnel is up but cannot reach the proxy. Restarting lt..."
+            kill $(cat lt.pid) 2>/dev/null || true
+            sleep 2
+            nohup lt --port 8080 --subdomain "$SUBDOMAIN" --local-host 127.0.0.1 > lt.log 2>&1 &
+            echo $! > lt.pid
+            sleep 5
+            if curl -sf --retry 3 --retry-delay 2 \
+                 -H "bypass-tunnel-reminder: 1" \
+                 -H "User-Agent: Mozilla/5.0" \
+                 "$PUBLIC_URL/health" > /dev/null; then
+              echo "✅ Tunnel is now healthy after restart."
+            else
+              echo "❌ Tunnel health check failed after restart."
+              cat lt.log
+              exit 1
+            fi
+          fi
+
           echo "PUBLIC_URL=$PUBLIC_URL" >> "$GITHUB_ENV"
 
-          # Fetch the tunnel password (public IP) for bypassing the landing page.
-          # See: https://loca.lt/mytunnelpassword
           TUNNEL_PASSWORD=$(curl -sS https://loca.lt/mytunnelpassword || true)
           echo "TUNNEL_PASSWORD=$TUNNEL_PASSWORD" >> "$GITHUB_ENV"
           echo "Tunnel password fetched."
@@ -87,7 +111,6 @@ jobs:
           echo "GET $MASTER_URL"
           echo ""
 
-          # The bypass header skips localtunnel's password/reminder page.
           PLAYLIST="$(curl -sS --retry 5 --retry-delay 2 --retry-all-errors \
             -H "bypass-tunnel-reminder: 1" \
             -H "User-Agent: Mozilla/5.0" \
@@ -111,10 +134,20 @@ jobs:
             echo "**Note for players:** If your player hits a password page, add the header \`bypass-tunnel-reminder: 1\` or use the password from \`https://loca.lt/mytunnelpassword\`."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Keep proxy alive
+      - name: Keep proxy alive (with process guardian)
         run: |
           MIN="${{ inputs.duration_minutes }}"
           if [ -z "$MIN" ] || ! [ "$MIN" -gt 0 ] 2>/dev/null; then MIN=60; fi
           if [ "$MIN" -gt 350 ]; then MIN=350; fi
           echo "Staying alive for $MIN minutes..."
-          sleep $(( MIN * 60 ))
+          # 关键修改 3: 进程守护，定期检查 lt 是否存活
+          for i in $(seq 1 $((MIN * 2))); do
+            if ! kill -0 $(cat lt.pid) 2>/dev/null; then
+              echo "⚠️ localtunnel process died. Restarting..."
+              SUBDOMAIN="twitch-proxy-${{ github.run_id }}"
+              nohup lt --port 8080 --subdomain "$SUBDOMAIN" --local-host 127.0.0.1 > lt.log 2>&1 &
+              echo $! > lt.pid
+              sleep 10 # 等待新隧道建立
+            fi
+            sleep 30
+          done
