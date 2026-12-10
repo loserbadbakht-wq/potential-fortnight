@@ -1,0 +1,119 @@
+name: Twitch m3u8 proxy (runner IP, fxTunnel)
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Twitch channel name (e.g. thegameawards)'
+        required: true
+        type: string
+      duration_minutes:
+        description: 'Keep the proxy alive for N minutes (max 350)'
+        required: false
+        default: '60'
+        type: string
+      fxtunnel_domain:
+        description: 'Optional custom subdomain (e.g. mytwitch). Leave blank for a random one.'
+        required: false
+        type: string
+
+jobs:
+  proxy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install fxTunnel
+        run: |
+          curl -fsSL https://fxtun.ru/install.sh | sh
+          # The installer places the binary in ~/.local/bin (or /usr/local/bin).
+          # Ensure it is on PATH for subsequent steps.
+          export PATH="$HOME/.local/bin:$PATH"
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+          fxtunnel --version
+
+      # (Optional) Log in if you want a reserved subdomain or higher limits.
+      # Set a repository secret FXTUNNEL_TOKEN with a token from fxtun.ru.
+      # - name: Log in to fxTunnel
+      #   if: ${{ secrets.FXTUNNEL_TOKEN != '' }}
+      #   run: echo "${{ secrets.FXTUNNEL_TOKEN }}" | fxtunnel login --token-stdin
+
+      - name: Start proxy server on runner
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          PORT: '8080'
+        run: |
+          nohup node scripts/proxy-server.mjs > proxy.log 2>&1 &
+          echo $! > proxy.pid
+          for i in $(seq 1 15); do
+            if curl -sf http://127.0.0.1:8080/health >/dev/null; then break; fi
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:8080/health || { echo "Proxy failed to start"; cat proxy.log; exit 1; }
+          echo "Proxy is up on :8080"
+
+      - name: Start fxTunnel
+        env:
+          CUSTOM_DOMAIN: ${{ inputs.fxtunnel_domain }}
+        run: |
+          # Build the fxTunnel command
+          ARGS="http 8080"
+          if [ -n "$CUSTOM_DOMAIN" ]; then
+            ARGS="$ARGS --domain $CUSTOM_DOMAIN"
+          fi
+
+          nohup fxtunnel $ARGS > fxtunnel.log 2>&1 &
+          echo $! > fxtunnel.pid
+
+          # Wait for the public URL to appear in the log
+          URL=""
+          for i in $(seq 1 30); do
+            URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.fxtun\.(ru|dev)' fxtunnel.log | head -1 || true)
+            if [ -n "$URL" ]; then break; fi
+            sleep 1
+          done
+
+          if [ -z "$URL" ]; then
+            echo "fxTunnel failed to provide a URL"
+            cat fxtunnel.log
+            exit 1
+          fi
+
+          echo "PUBLIC_URL=$URL" >> "$GITHUB_ENV"
+          echo "### 🎬 Proxy is live via fxTunnel" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Master playlist: \`$URL/master.m3u8?channel=${{ inputs.channel }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Public URL: $URL"
+
+      - name: Fetch & echo reconstructed m3u8
+        run: |
+          MASTER_URL="$PUBLIC_URL/master.m3u8?channel=${{ inputs.channel }}"
+          echo "GET $MASTER_URL"
+          echo ""
+          curl -sS "$MASTER_URL" | tee master.m3u8
+          echo ""
+          echo "================================================================"
+          echo "Open this URL in VLC / mpv / ffplay while the job is running:"
+          echo "  $MASTER_URL"
+          echo "================================================================"
+
+      - name: Upload m3u8 as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: master-m3u8
+          path: master.m3u8
+          if-no-files-found: error
+
+      - name: Keep proxy alive
+        run: |
+          MIN="${{ inputs.duration_minutes }}"
+          if [ -z "$MIN" ] || ! [ "$MIN" -gt 0 ] 2>/dev/null; then MIN=60; fi
+          if [ "$MIN" -gt 350 ]; then MIN=350; fi
+          echo "Staying alive for $MIN minutes..."
+          sleep $(( MIN * 60 ))
