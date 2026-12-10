@@ -50,26 +50,34 @@ jobs:
 
       - name: Start localshare tunnel
         run: |
-          # localshare prints a JSON object containing the public URL.
-          # --no-qr suppresses the QR code; --json enables machine-readable output.
           nohup localshare 8080 --json --no-qr > localshare.log 2>&1 &
           echo $! > localshare.pid
 
           PUBLIC_URL=""
           for i in $(seq 1 30); do
-            JSON_LINE=$(grep -m1 '^{' localshare.log || true)
+            # ---- attempt 1: parse JSON (field may be public_url, publicUrl, or url) ----
+            JSON_LINE=$(grep -oE '\{[^{}]*"public_url"[^{}]*\}|\{[^{}]*"publicUrl"[^{}]*\}|\{[^{}]*"url"[^{}]*\}' localshare.log | head -1 || true)
             if [ -n "$JSON_LINE" ]; then
-              PUBLIC_URL=$(echo "$JSON_LINE" | jq -r '.url' 2>/dev/null || true)
+              PUBLIC_URL=$(echo "$JSON_LINE" | jq -r '.public_url // .publicUrl // .url // empty' 2>/dev/null || true)
               if [ -n "$PUBLIC_URL" ] && [ "$PUBLIC_URL" != "null" ]; then
-                echo "localshare tunnel established: $PUBLIC_URL"
+                echo "Parsed URL from JSON: $PUBLIC_URL"
                 break
               fi
             fi
+
+            # ---- attempt 2: parse the human-readable "Public URL" line ----
+            # The README shows: │ Public URL : https://a1b2c3.relay.localshare.dev │
+            PUBLIC_URL=$(grep -oP 'Public URL\s*:\s*\K\S+' localshare.log | head -1 || true)
+            if [ -n "$PUBLIC_URL" ]; then
+              echo "Parsed URL from human-readable output: $PUBLIC_URL"
+              break
+            fi
+
             sleep 1
           done
 
-          if [ -z "$PUBLIC_URL" ]; then
-            echo "Failed to obtain localshare public URL. Log:"
+          if [ -z "$PUBLIC_URL" ] || [ "$PUBLIC_URL" = "null" ]; then
+            echo "Failed to obtain localshare public URL. Full log:"
             cat localshare.log
             exit 1
           fi
