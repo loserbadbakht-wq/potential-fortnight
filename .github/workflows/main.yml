@@ -1,10 +1,10 @@
-name: Twitch m3u8 proxy (runner IP via localtunnel)
+name: Twitch m3u8 proxy (Telegraph handoff)
 
 on:
   workflow_dispatch:
     inputs:
       channel:
-        description: 'Twitch channel name (e.g. ironmouse)'
+        description: 'Twitch channel name (must match the worker CHANNEL)'
         required: true
         type: string
       duration_minutes:
@@ -17,6 +17,8 @@ jobs:
   proxy:
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    env:
+      CHANNEL_INPUT: ${{ inputs.channel }}
     steps:
       - uses: actions/checkout@v4
 
@@ -26,9 +28,15 @@ jobs:
           node-version: '20'
 
       - name: Install localtunnel
+        run: npm install -g localtunnel
+
+      - name: Verify Telegraph title matches input
+        env:
+          ACCESS_TOKEN: ${{ secrets.ACCESS_TOKEN }}
+          CHANNEL: ${{ inputs.channel }}
         run: |
-          npm install -g localtunnel
-          lt --version
+          node scripts/telegraph.js check
+          echo "✅ Telegraph title matches '${{ inputs.channel }}'"
 
       - name: Start proxy server on runner
         env:
@@ -44,153 +52,126 @@ jobs:
           curl -sf http://127.0.0.1:8080/health || { echo "Proxy failed to start"; cat proxy.log; exit 1; }
           echo "Proxy is up on :8080."
 
-      - name: Start localtunnel (IPv4, unique subdomain, health check)
+      - name: Start localtunnel
         run: |
-          # run_attempt is included so re-runs never collide with a stale
-          # subdomain registration from a previous attempt (cause of 400s).
           SUBDOMAIN="twitch-proxy-${{ github.run_id }}-${{ github.run_attempt }}"
-          echo "$SUBDOMAIN" > subdomain.txt
-
-          # --local-host 127.0.0.1 forces IPv4. Without it Node resolves
-          # 'localhost' to ::1 first, localtunnel dials the wrong loopback,
-          # and requests intermittently time out as HTTP 408.
           nohup lt --port 8080 --subdomain "$SUBDOMAIN" --local-host 127.0.0.1 > lt.log 2>&1 &
           echo $! > lt.pid
 
-          PUBLIC_URL=""
+          URL=""
           for i in $(seq 1 30); do
-            PUBLIC_URL=$(grep -oP 'your url is:\s*\K\S+' lt.log | head -1 || true)
-            if [ -n "$PUBLIC_URL" ]; then
-              echo "localtunnel URL: $PUBLIC_URL"
-              break
-            fi
+            URL=$(grep -oP 'your url is:\s*\K\S+' lt.log | head -1 || true)
+            if [ -n "$URL" ]; then break; fi
             sleep 1
           done
+          if [ -z "$URL" ]; then echo "Tunnel failed"; cat lt.log; exit 1; fi
 
-          if [ -z "$PUBLIC_URL" ]; then
-            echo "Failed to obtain localtunnel URL. Log:"
-            cat lt.log
-            exit 1
-          fi
-          echo "$PUBLIC_URL" > public_url.txt
-
-          echo "Verifying tunnel connectivity end-to-end..."
-          if curl -sf --retry 3 --retry-delay 2 --max-time 15 \
-               -H "bypass-tunnel-reminder: 1" \
-               -H "User-Agent: Mozilla/5.0" \
-               "$PUBLIC_URL/health" > /dev/null; then
-            echo "✅ Tunnel is healthy."
-          else
-            echo "❌ Tunnel up but cannot reach proxy. Restarting lt..."
-            kill "$(cat lt.pid)" 2>/dev/null || true
-            sleep 2
-            nohup lt --port 8080 --subdomain "$SUBDOMAIN" --local-host 127.0.0.1 > lt.log 2>&1 &
-            echo $! > lt.pid
-            sleep 8
-            PUBLIC_URL=$(grep -oP 'your url is:\s*\K\S+' lt.log | head -1 || true)
-            echo "$PUBLIC_URL" > public_url.txt
-            if curl -sf --retry 3 --retry-delay 2 --max-time 15 \
-                 -H "bypass-tunnel-reminder: 1" \
-                 -H "User-Agent: Mozilla/5.0" \
-                 "$PUBLIC_URL/health" > /dev/null; then
-              echo "✅ Tunnel is healthy after restart."
-            else
-              echo "❌ Health check failed after restart."
-              cat lt.log
-              exit 1
-            fi
+          # Health-check through the public URL
+          if ! curl -sf --retry 3 --retry-delay 2 --max-time 15 \
+               -H "bypass-tunnel-reminder: 1" -H "User-Agent: curl/8" \
+               "$URL/health" >/dev/null; then
+            echo "Tunnel not reachable"; cat lt.log; exit 1
           fi
 
-          echo "PUBLIC_URL=$PUBLIC_URL" >> "$GITHUB_ENV"
+          echo "PUBLIC_URL=$URL" >> "$GITHUB_ENV"
+          echo "Localtunnel: $URL"
 
-          echo "### 🎬 Proxy is live (localtunnel HTTPS)" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Master playlist: \`${PUBLIC_URL}/master.m3u8?channel=${{ inputs.channel }}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "⚠️ Password page: use the value from \`https://loca.lt/mytunnelpassword\`, or send header \`bypass-tunnel-reminder: 1\`." >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Fetch & echo reconstructed m3u8
+      - name: Fetch master playlist through localtunnel and build content
+        id: build
         run: |
           MASTER_URL="${PUBLIC_URL}/master.m3u8?channel=${{ inputs.channel }}"
-          echo "GET $MASTER_URL"
+          echo "Fetching master: $MASTER_URL"
+
+          RESP=$(curl -sS --retry 5 --retry-delay 2 --retry-all-errors \
+            -H "bypass-tunnel-reminder: 1" -H "User-Agent: curl/8" \
+            "$MASTER_URL")
+          echo "$RESP" > master.m3u8
+
+          # Parse variants and build JSON
+          node -e '
+          const fs = require("fs");
+          const text = fs.readFileSync("master.m3u8", "utf8");
+          const masterUrl = process.env.MASTER_URL;
+          const lines = text.split("\n");
+          const variants = [];
+          let info = null;
+          for (const line of lines) {
+            const t = line.trim();
+            if (t.startsWith("#EXT-X-STREAM-INF:")) info = t;
+            else if (t && !t.startsWith("#") && info) {
+              let name = "Unknown", height = 0, fr = 0;
+              const r = info.match(/RESOLUTION=(\d+)x(\d+)/);
+              if (r) height = parseInt(r[2], 10);
+              const f = info.match(/FRAME-RATE=([\d.]+)/);
+              if (f) fr = Math.round(parseFloat(f[1]));
+              if (info.includes("audio") || height === 0) name = "فقط صدا";
+              else { name = height + "p"; if (fr > 30) name += "60"; }
+              variants.push({ name, url: t });
+              info = null;
+            }
+          }
+          variants.sort((a, b) => {
+            const aa = a.name === "فقط صدا" ? 1 : 0;
+            const bb = b.name === "فقط صدا" ? 1 : 0;
+            if (aa !== bb) return aa - bb;
+            return (parseInt(b.name) || 0) - (parseInt(a.name) || 0);
+          });
+          const content = { masterUrl, variants, updatedAt: Date.now() };
+          fs.writeFileSync("content.json", JSON.stringify(content));
+          '
+          echo "Content JSON:"
+          cat content.json
+        env:
+          MASTER_URL: ${{ env.PUBLIC_URL }}/master.m3u8?channel=${{ inputs.channel }}
+
+      - name: Write content to Telegraph
+        env:
+          ACCESS_TOKEN: ${{ secrets.ACCESS_TOKEN }}
+          CONTENT_JSON: ${{ hashFiles('content.json') != '' && '' || '' }}   # placeholder; real value set below
+        run: |
+          export CONTENT_JSON="$(cat content.json)"
+          node scripts/telegraph.js write
+
+      - name: Echo playlists
+        run: |
+          echo "=== Reconstruction summary ==="
+          echo "Master playlist: ${PUBLIC_URL}/master.m3u8?channel=${{ inputs.channel }}"
           echo ""
+          echo "=== master.m3u8 ==="
+          cat master.m3u8
+          echo ""
+          echo "=== variants ==="
+          node -e 'const c=require("./content.json"); c.variants.forEach(v=>console.log(v.name, v.url))'
 
-          PLAYLIST="$(curl -sS --retry 5 --retry-delay 2 --retry-all-errors --max-time 30 \
-            -H "bypass-tunnel-reminder: 1" \
-            -H "User-Agent: Mozilla/5.0" \
-            "$MASTER_URL")"
-          printf '%s\n' "$PLAYLIST"
-
-          {
-            echo ""
-            echo "### 📺 Reconstructed m3u8"
-            echo ""
-            echo '```m3u8'
-            printf '%s\n' "$PLAYLIST"
-            echo '```'
-            echo ""
-            echo "Open this URL in VLC / mpv / ffplay while the job is running:"
-            echo ""
-            echo '```'
-            echo "$MASTER_URL"
-            echo '```'
-            echo ""
-            echo "**Note for players:** If your player hits a password page, add header \`bypass-tunnel-reminder: 1\` or use the password from \`https://loca.lt/mytunnelpassword\`."
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Keep proxy alive (guardian with end-to-end health check)
+      - name: Keep proxy alive with heartbeat
         run: |
           MIN="${{ inputs.duration_minutes }}"
           if [ -z "$MIN" ] || ! [ "$MIN" -gt 0 ] 2>/dev/null; then MIN=60; fi
           if [ "$MIN" -gt 350 ]; then MIN=350; fi
-          echo "Staying alive for $MIN minutes with guardian..."
+          echo "Staying alive for $MIN minutes..."
 
-          CHANNEL="${{ inputs.channel }}"
-          ITERATIONS=$(( MIN * 2 ))   # one tick every 30 s
-          FAILS=0
-          MAX_FAILS=3
-
-          restart_lt() {
-            echo "[$(date -u +%H:%M:%S)] restarting lt..."
-            kill "$(cat lt.pid)" 2>/dev/null || true
-            sleep 2
-            nohup lt --port 8080 --subdomain "$(cat subdomain.txt)" \
-              --local-host 127.0.0.1 > lt.log 2>&1 &
-            echo $! > lt.pid
-            sleep 8
-            local NEW_URL OLD_URL
-            NEW_URL=$(grep -oP 'your url is:\s*\K\S+' lt.log | head -1 || true)
-            OLD_URL=$(cat public_url.txt 2>/dev/null || true)
-            if [ -n "$NEW_URL" ]; then
-              echo "$NEW_URL" > public_url.txt
-              if [ "$NEW_URL" != "$OLD_URL" ]; then
-                echo "### 🔄 Tunnel URL changed" >> "$GITHUB_STEP_SUMMARY"
-                echo "" >> "$GITHUB_STEP_SUMMARY"
-                echo "\`${NEW_URL}/master.m3u8?channel=${CHANNEL}\`" >> "$GITHUB_STEP_SUMMARY"
-              fi
-            fi
-          }
-
+          ITERATIONS=$(( MIN * 2 ))
           for i in $(seq 1 $ITERATIONS); do
-            if ! kill -0 "$(cat lt.pid)" 2>/dev/null; then
-              echo "[$(date -u +%H:%M:%S)] lt process died"
-              restart_lt
-              FAILS=0
-            else
-              URL=$(cat public_url.txt)
-              if curl -sf --max-time 10 \
-                   -H "bypass-tunnel-reminder: 1" \
-                   -H "User-Agent: Mozilla/5.0" \
-                   "$URL/health" > /dev/null; then
-                FAILS=0
-              else
-                FAILS=$((FAILS + 1))
-                echo "[$(date -u +%H:%M:%S)] health check failed ($FAILS/$MAX_FAILS)"
-                if [ "$FAILS" -ge "$MAX_FAILS" ]; then
-                  restart_lt
-                  FAILS=0
-                fi
-              fi
-            fi
             sleep 30
+            if [ $(( i % 2 )) -eq 0 ]; then
+              # heartbeat every 60s
+              export CONTENT_JSON="$(cat content.json)"
+              export ACCESS_TOKEN="${{ secrets.ACCESS_TOKEN }}"
+              node scripts/telegraph.js heartbeat >/dev/null 2>&1 || echo "heartbeat failed"
+            fi
+            # process guardian
+            if ! kill -0 "$(cat lt.pid)" 2>/dev/null; then
+              echo "lt died, restarting..."
+              SUBDOMAIN="twitch-proxy-${{ github.run_id }}-${{ github.run_attempt }}"
+              nohup lt --port 8080 --subdomain "$SUBDOMAIN" --local-host 127.0.0.1 > lt.log 2>&1 &
+              echo $! > lt.pid
+              sleep 8
+            fi
           done
+
+      - name: Clear Telegraph content on exit
+        if: always()
+        env:
+          ACCESS_TOKEN: ${{ secrets.ACCESS_TOKEN }}
+        run: |
+          node scripts/telegraph.js clear || echo "clear failed"
