@@ -1,10 +1,10 @@
-name: Twitch m3u8 proxy (runner IP)
+name: Twitch m3u8 proxy (runner IP via bore.pub)
 
 on:
   workflow_dispatch:
     inputs:
       channel:
-        description: 'Twitch channel name (e.g. thegameawards)'
+        description: 'Twitch channel name (e.g. ironmouse)'
         required: true
         type: string
       duration_minutes:
@@ -25,12 +25,12 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Install cloudflared (tunnel)
+      - name: Install bore tunnel client
         run: |
-          curl -fsSL -o cloudflared \
-            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
-          chmod +x cloudflared
-          sudo mv cloudflared /usr/local/bin/cloudflared
+          BORE_VERSION="0.5.2"
+          curl -sSL "https://github.com/ekzhang/bore/releases/download/v${BORE_VERSION}/bore-v${BORE_VERSION}-x86_64-unknown-linux-musl.tar.gz" | tar xz
+          sudo mv bore /usr/local/bin/
+          bore --version
 
       - name: Start proxy server on runner
         env:
@@ -44,52 +44,48 @@ jobs:
             sleep 1
           done
           curl -sf http://127.0.0.1:8080/health || { echo "Proxy failed to start"; cat proxy.log; exit 1; }
-          echo "Proxy is up."
+          echo "Proxy is up on :8080."
 
-      - name: Start Cloudflare quick tunnel
+      - name: Start bore tunnel
         run: |
-          nohup cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate > tunnel.log 2>&1 &
-          echo $! > tunnel.pid
+          # Start bore in background; it assigns a random port on bore.pub
+          nohup bore local 8080 --to bore.pub > bore.log 2>&1 &
+          echo $! > bore.pid
 
-          URL=""
-          for i in $(seq 1 60); do
-            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' tunnel.log | head -1 || true)
-            if [ -n "$URL" ]; then break; fi
-            sleep 1
-          done
-          if [ -z "$URL" ]; then echo "Tunnel failed"; cat tunnel.log; exit 1; fi
-
-          echo "PUBLIC_URL=$URL" >> "$GITHUB_ENV"
-          echo "### 🎬 Proxy is live" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Master playlist: \`$URL/master.m3u8?channel=${{ inputs.channel }}\`" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Wait for tunnel DNS & fetch reconstructed m3u8
-        run: |
-          MASTER_URL="$PUBLIC_URL/master.m3u8?channel=${{ inputs.channel }}"
-          HOST="$(echo "$PUBLIC_URL" | sed -e 's|https\?://||' -e 's|/.*||')"
-
-          echo "Waiting for DNS to resolve $HOST ..."
-          RESOLVED=0
+          # Wait for the log line that contains the assigned public port.
+          # Example log line: "listening at bore.pub:12345"
+          PORT=""
           for i in $(seq 1 30); do
-            if getent hosts "$HOST" >/dev/null 2>&1; then
-              echo "DNS resolved after $(( i * 2 ))s."
-              RESOLVED=1
+            PORT=$(grep -oP 'listening at bore\.pub:\K\d+' bore.log || true)
+            if [ -n "$PORT" ]; then
+              echo "bore tunnel established on port $PORT"
               break
             fi
-            sleep 2
+            sleep 1
           done
 
-          if [ "$RESOLVED" -ne 1 ]; then
-            echo "DNS for $HOST did not resolve within 60s. Tunnel log:"
-            cat tunnel.log
+          if [ -z "$PORT" ]; then
+            echo "Failed to extract bore port. Log:"
+            cat bore.log
             exit 1
           fi
 
-          echo ""
+          PUBLIC_URL="http://bore.pub:${PORT}"
+          echo "PUBLIC_URL=$PUBLIC_URL" >> "$GITHUB_ENV"
+
+          echo "### 🎬 Proxy is live" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Master playlist: \`${PUBLIC_URL}/master.m3u8?channel=${{ inputs.channel }}\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fetch & echo reconstructed m3u8
+        run: |
+          MASTER_URL="${PUBLIC_URL}/master.m3u8?channel=${{ inputs.channel }}"
+
           echo "GET $MASTER_URL"
           echo ""
 
+          # bore.pub DNS resolves instantly, but retry in case the edge is
+          # still warming up.
           PLAYLIST="$(curl -sS --retry 5 --retry-delay 2 --retry-all-errors "$MASTER_URL")"
           printf '%s\n' "$PLAYLIST"
 
