@@ -1,4 +1,4 @@
-name: Twitch m3u8 proxy (runner IP via localshare)
+name: Twitch m3u8 proxy (runner IP via localtunnel)
 
 on:
   workflow_dispatch:
@@ -25,14 +25,10 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Install localshare (latest Linux binary)
+      - name: Install localtunnel
         run: |
-          ASSET_URL=$(curl -s https://api.github.com/repos/unknownman/localshare/releases/latest \
-            | jq -r '.assets[] | select(.name | contains("x86_64-unknown-linux-gnu")) | .browser_download_url')
-          echo "Downloading $ASSET_URL"
-          curl -sSL "$ASSET_URL" | tar xz
-          sudo mv localshare /usr/local/bin/
-          localshare --version
+          npm install -g localtunnel
+          lt --version
 
       - name: Start proxy server on runner
         env:
@@ -48,55 +44,54 @@ jobs:
           curl -sf http://127.0.0.1:8080/health || { echo "Proxy failed to start"; cat proxy.log; exit 1; }
           echo "Proxy is up on :8080."
 
-      - name: Start localshare tunnel
+      - name: Start localtunnel (deterministic subdomain)
         run: |
-          nohup localshare 8080 --json --no-qr > localshare.log 2>&1 &
-          echo $! > localshare.pid
+          SUBDOMAIN="twitch-proxy-${{ github.run_id }}"
+          nohup lt --port 8080 --subdomain "$SUBDOMAIN" > lt.log 2>&1 &
+          echo $! > lt.pid
 
           PUBLIC_URL=""
           for i in $(seq 1 30); do
-            # ---- attempt 1: parse JSON (field may be public_url, publicUrl, or url) ----
-            JSON_LINE=$(grep -oE '\{[^{}]*"public_url"[^{}]*\}|\{[^{}]*"publicUrl"[^{}]*\}|\{[^{}]*"url"[^{}]*\}' localshare.log | head -1 || true)
-            if [ -n "$JSON_LINE" ]; then
-              PUBLIC_URL=$(echo "$JSON_LINE" | jq -r '.public_url // .publicUrl // .url // empty' 2>/dev/null || true)
-              if [ -n "$PUBLIC_URL" ] && [ "$PUBLIC_URL" != "null" ]; then
-                echo "Parsed URL from JSON: $PUBLIC_URL"
-                break
-              fi
-            fi
-
-            # ---- attempt 2: parse the human-readable "Public URL" line ----
-            # The README shows: │ Public URL : https://a1b2c3.relay.localshare.dev │
-            PUBLIC_URL=$(grep -oP 'Public URL\s*:\s*\K\S+' localshare.log | head -1 || true)
+            # localtunnel prints "your url is: https://...."
+            PUBLIC_URL=$(grep -oP 'your url is:\s*\K\S+' lt.log | head -1 || true)
             if [ -n "$PUBLIC_URL" ]; then
-              echo "Parsed URL from human-readable output: $PUBLIC_URL"
+              echo "localtunnel URL: $PUBLIC_URL"
               break
             fi
-
             sleep 1
           done
 
-          if [ -z "$PUBLIC_URL" ] || [ "$PUBLIC_URL" = "null" ]; then
-            echo "Failed to obtain localshare public URL. Full log:"
-            cat localshare.log
+          if [ -z "$PUBLIC_URL" ]; then
+            echo "Failed to obtain localtunnel URL. Log:"
+            cat lt.log
             exit 1
           fi
 
           echo "PUBLIC_URL=$PUBLIC_URL" >> "$GITHUB_ENV"
 
-          echo "### 🎬 Proxy is live (localshare HTTPS)" >> "$GITHUB_STEP_SUMMARY"
+          # Fetch the tunnel password (public IP) for bypassing the landing page.
+          # See: https://loca.lt/mytunnelpassword
+          TUNNEL_PASSWORD=$(curl -sS https://loca.lt/mytunnelpassword || true)
+          echo "TUNNEL_PASSWORD=$TUNNEL_PASSWORD" >> "$GITHUB_ENV"
+          echo "Tunnel password fetched."
+
+          echo "### 🎬 Proxy is live (localtunnel HTTPS)" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "Master playlist: \`${PUBLIC_URL}/master.m3u8?channel=${{ inputs.channel }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "⚠️ If you see a password page, use the password from \`https://loca.lt/mytunnelpassword\` or add the header \`bypass-tunnel-reminder: 1\`." >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Fetch & echo reconstructed m3u8
+      - name: Fetch & echo reconstructed m3u8 (with bypass header)
         run: |
           MASTER_URL="${PUBLIC_URL}/master.m3u8?channel=${{ inputs.channel }}"
-
           echo "GET $MASTER_URL"
           echo ""
 
-          # localshare provides a valid HTTPS certificate, so no -k flag is needed.
-          PLAYLIST="$(curl -sS --retry 5 --retry-delay 2 --retry-all-errors "$MASTER_URL")"
+          # The bypass header skips localtunnel's password/reminder page.
+          PLAYLIST="$(curl -sS --retry 5 --retry-delay 2 --retry-all-errors \
+            -H "bypass-tunnel-reminder: 1" \
+            -H "User-Agent: Mozilla/5.0" \
+            "$MASTER_URL")"
           printf '%s\n' "$PLAYLIST"
 
           {
@@ -112,6 +107,8 @@ jobs:
             echo '```'
             echo "$MASTER_URL"
             echo '```'
+            echo ""
+            echo "**Note for players:** If your player hits a password page, add the header \`bypass-tunnel-reminder: 1\` or use the password from \`https://loca.lt/mytunnelpassword\`."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Keep proxy alive
