@@ -5,10 +5,9 @@
 //   CONTENT_JSON='...' node scripts/telegraph.js heartbeat
 //   node scripts/telegraph.js clear
 //
-// editPage sends access_token / title / content in the POST body, not the
-// query string, because Telegraph's nginx front-end rejects URLs longer
-// than ~3115 chars with 400 — even though the documented content limit is
-// 64 KB. The POST body has no such URL-length constraint.
+// editPage requires a title on every call. If CHANNEL is not provided,
+// the current page title is fetched and reused, so write/heartbeat/clear
+// never fail with TITLE_REQUIRED regardless of caller env.
 
 const TELEGRAPH_PATH = 'Anonymous-12-10-36';   // ← change after recreating the page
 const API = 'https://api.telegra.ph';
@@ -22,11 +21,21 @@ async function getPage() {
   return res.json();
 }
 
-// POST body form — no URL-length limit.
+async function resolveTitle(title) {
+  if (title !== undefined && title !== null && title !== '') return title;
+  const page = await getPage();
+  const current = page.result?.title;
+  if (!current) throw new Error('Cannot resolve title: page has no title and CHANNEL was not provided');
+  return current;
+}
+
+// POST body form — no URL-length limit, always includes a title.
 async function editPage({ title, contentNodes }) {
+  const finalTitle = await resolveTitle(title);
+
   const body = new URLSearchParams();
   body.set('access_token', TOKEN);
-  if (title !== undefined) body.set('title', title);
+  body.set('title', finalTitle);
   if (contentNodes !== undefined) body.set('content', JSON.stringify(contentNodes));
 
   const res = await fetch(`${API}/editPage/${TELEGRAPH_PATH}`, {
@@ -36,7 +45,6 @@ async function editPage({ title, contentNodes }) {
   });
 
   if (!res.ok) {
-    // Read the body so the log shows the actual error, not just the status.
     const text = await res.text().catch(() => '');
     throw new Error('editPage HTTP ' + res.status + ' — ' + text.slice(0, 500));
   }
@@ -66,7 +74,7 @@ if (action === 'check') {
   if (action === 'heartbeat') content.updatedAt = Date.now();
   const nodes = [{ tag: 'pre', children: [JSON.stringify(content)] }];
   const res = await editPage({
-    title: process.env.CHANNEL || undefined,
+    title: process.env.CHANNEL,
     contentNodes: nodes,
   });
   console.log(JSON.stringify({ ok: true, path: res.result?.path || TELEGRAPH_PATH }));
@@ -79,4 +87,4 @@ if (action === 'check') {
 } else {
   console.error('Usage: node scripts/telegraph.js <check|write|heartbeat|clear>');
   process.exit(1);
-  }
+}
