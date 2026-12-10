@@ -1,4 +1,4 @@
-name: Twitch m3u8 proxy (runner IP, fxTunnel)
+name: Twitch m3u8 proxy (runner IP)
 
 on:
   workflow_dispatch:
@@ -11,10 +11,6 @@ on:
         description: 'Keep the proxy alive for N minutes (max 350)'
         required: false
         default: '60'
-        type: string
-      fxtunnel_domain:
-        description: 'Optional custom subdomain (e.g. mytwitch). Leave blank for a random one.'
-        required: false
         type: string
 
 jobs:
@@ -29,14 +25,12 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Install fxTunnel
+      - name: Install cloudflared (tunnel)
         run: |
-          curl -fsSL https://fxtun.ru/install.sh | sh
-          # The installer places the binary in ~/.local/bin.
-          export PATH="$HOME/.local/bin:$PATH"
-          echo "$HOME/.local/bin" >> $GITHUB_PATH
-          # Correct syntax: 'version' is a subcommand, not a flag
-          fxtunnel version
+          curl -fsSL -o cloudflared \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x cloudflared
+          sudo mv cloudflared /usr/local/bin/cloudflared
 
       - name: Start proxy server on runner
         env:
@@ -45,46 +39,31 @@ jobs:
         run: |
           nohup node scripts/proxy-server.mjs > proxy.log 2>&1 &
           echo $! > proxy.pid
+          # wait for it to come up
           for i in $(seq 1 15); do
             if curl -sf http://127.0.0.1:8080/health >/dev/null; then break; fi
             sleep 1
           done
           curl -sf http://127.0.0.1:8080/health || { echo "Proxy failed to start"; cat proxy.log; exit 1; }
-          echo "Proxy is up on :8080"
+          echo "Proxy is up."
 
-      - name: Start fxTunnel
-        env:
-          CUSTOM_DOMAIN: ${{ inputs.fxtunnel_domain }}
+      - name: Start Cloudflare quick tunnel
         run: |
-          # Build the fxTunnel command
-          ARGS="http 8080"
-          if [ -n "$CUSTOM_DOMAIN" ]; then
-            ARGS="$ARGS --domain $CUSTOM_DOMAIN"
-          fi
+          nohup cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate > tunnel.log 2>&1 &
+          echo $! > tunnel.pid
 
-          nohup fxtunnel $ARGS > fxtunnel.log 2>&1 &
-          echo $! > fxtunnel.pid
-
-          # Wait for the public URL to appear in the log
           URL=""
-          for i in $(seq 1 30); do
-            # fxTunnel URLs look like https://<subdomain>.fxtun.ru or .fxtun.dev
-            URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.fxtun\.(ru|dev)' fxtunnel.log | head -1 || true)
+          for i in $(seq 1 60); do
+            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' tunnel.log | head -1 || true)
             if [ -n "$URL" ]; then break; fi
             sleep 1
           done
-
-          if [ -z "$URL" ]; then
-            echo "fxTunnel failed to provide a URL"
-            cat fxtunnel.log
-            exit 1
-          fi
+          if [ -z "$URL" ]; then echo "Tunnel failed"; cat tunnel.log; exit 1; fi
 
           echo "PUBLIC_URL=$URL" >> "$GITHUB_ENV"
-          echo "### 🎬 Proxy is live via fxTunnel" >> "$GITHUB_STEP_SUMMARY"
+          echo "### 🎬 Proxy is live" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "Master playlist: \`$URL/master.m3u8?channel=${{ inputs.channel }}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "Public URL: $URL"
 
       - name: Fetch & echo reconstructed m3u8
         run: |
